@@ -91,6 +91,50 @@ test("an older folder tree cannot restore a pre-rename folder name", async (t) =
 	assert.doesNotMatch(ui.container.textContent, /Old name/);
 });
 
+const tree = { folders: [
+	{ id: "a", name: "Clients", parentId: null },
+	{ id: "b", name: "Acme", parentId: "a" },
+	{ id: "c", name: "Contracts", parentId: "b" },
+	{ id: "d", name: "Photos", parentId: null },
+] };
+const folderNames = (ui) => [...ui.container.querySelectorAll("li a")].map((link) => link.textContent);
+const toggle = (ui, name) => act(() => ui.container.querySelector(`[aria-label="drive.foldersToggle: ${name}"]`).click());
+
+test("subfolders stay hidden until their folder is expanded, and the choice is remembered", async (t) => {
+	const ui = setup(t);
+	globalThis.driveSearch = "";
+	await ui.render(DriveNav);
+	await ui.reply(0, tree);
+	assert.deepEqual(folderNames(ui), ["Clients", "Photos"]);
+	assert.equal(ui.container.querySelector('[aria-label="drive.foldersToggle: Photos"]'), null);
+	await toggle(ui, "Clients");
+	assert.deepEqual(folderNames(ui), ["Clients", "Acme", "Photos"]);
+	assert.deepEqual(JSON.parse(window.localStorage.getItem("mailflare-drive-folders-expanded")), ["a"]);
+	await toggle(ui, "Clients");
+	assert.deepEqual(folderNames(ui), ["Clients", "Photos"]);
+});
+
+test("opening a nested folder expands its parents, and collapsing them afterwards survives a refresh", async (t) => {
+	const ui = setup(t);
+	globalThis.driveSearch = "folder=c";
+	await ui.render(DriveNav);
+	await ui.reply(0, tree);
+	assert.deepEqual(folderNames(ui), ["Clients", "Acme", "Contracts", "Photos"]);
+	await toggle(ui, "Clients");
+	await ui.dispatch("mailflare:drive-folders");
+	await ui.reply(1, tree);
+	assert.deepEqual(folderNames(ui), ["Clients", "Photos"]);
+});
+
+test("an unreadable saved expansion falls back to a collapsed tree", async (t) => {
+	const ui = setup(t);
+	globalThis.driveSearch = "";
+	window.localStorage.setItem("mailflare-drive-folders-expanded", "{broken");
+	await ui.render(DriveNav);
+	await ui.reply(0, tree);
+	assert.deepEqual(folderNames(ui), ["Clients", "Photos"]);
+});
+
 test("an older listing of the same folder cannot restore a deleted item", async (t) => {
 	const ui = setup(t);
 	globalThis.driveSearch = "folder=parent";

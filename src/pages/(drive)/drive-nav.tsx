@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import clsx from "clsx";
@@ -23,21 +23,34 @@ import { createDriveReadTracker } from "./drive-reads";
 
 const itemClass = "flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm text-neutral-700 outline-none data-[highlighted]:bg-neutral-100";
 const FOLDERS_OPEN_KEY = "mailflare-drive-folders-open";
+const EXPANDED_KEY = "mailflare-drive-folders-expanded";
+/** How long items are held over a collapsed folder before it opens, so a subfolder can be the drop target. */
+const DRAG_EXPAND_MS = 700;
 
 type FolderNode = { id: string; name: string; parentId: string | null };
 
-function flattenFolders(folders: FolderNode[]): (FolderNode & { depth: number })[] {
+type FolderRow = FolderNode & { depth: number; hasChildren: boolean };
+
+function readExpanded(): Set<string> {
+	try {
+		const saved: unknown = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]");
+		return new Set(Array.isArray(saved) ? saved.filter((id): id is string => typeof id === "string") : []);
+	} catch { /* storage unavailable or unreadable */ return new Set(); }
+}
+
+/** The rows to show, in tree order: a folder's children only when it is in `expanded`. */
+function visibleFolders(folders: FolderNode[], expanded: Set<string>): FolderRow[] {
 	const known = new Set(folders.map((folder) => folder.id));
 	const children = new Map<string | null, FolderNode[]>();
 	for (const folder of folders) {
 		const key = folder.parentId && known.has(folder.parentId) ? folder.parentId : null;
 		children.set(key, [...(children.get(key) ?? []), folder]);
 	}
-	const rows: (FolderNode & { depth: number })[] = [];
+	const rows: FolderRow[] = [];
 	const visit = (parent: string | null, depth: number) => {
 		for (const folder of (children.get(parent) ?? []).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }))) {
-			rows.push({ ...folder, depth });
-			visit(folder.id, depth + 1);
+			rows.push({ ...folder, depth, hasChildren: children.has(folder.id) });
+			if (expanded.has(folder.id)) visit(folder.id, depth + 1);
 		}
 	};
 	visit(null, 0);
@@ -56,6 +69,9 @@ export function DriveNav({ onNavigate }: { onNavigate?: () => void }) {
 		try { return localStorage.getItem(FOLDERS_OPEN_KEY) === "1"; } catch { /* storage unavailable */ return false; }
 	});
 	const [folders, setFolders] = useState<FolderNode[]>([]);
+	const [expanded, setExpanded] = useState(readExpanded);
+	// The open folder whose parents were already expanded, so collapsing them afterwards sticks.
+	const revealed = useRef<string | null>(null);
 	const [folderReads] = useState(createDriveReadTracker);
 	const compact = minimal && !mobile;
 	const [creating, setCreating] = useState(false);
@@ -97,6 +113,18 @@ export function DriveNav({ onNavigate }: { onNavigate?: () => void }) {
 		});
 	}
 
+	useEffect(() => {
+		try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded])); } catch { /* ignore */ }
+	}, [expanded]);
+
+	function toggleFolder(id: string) {
+		setExpanded((current) => {
+			const next = new Set(current);
+			if (!next.delete(id)) next.add(id);
+			return next;
+		});
+	}
+
 	async function createFolder(event: React.FormEvent) {
 		event.preventDefault();
 		const name = folderName.trim();
@@ -117,8 +145,22 @@ export function DriveNav({ onNavigate }: { onNavigate?: () => void }) {
 		} finally { setSaving(false); }
 	}
 
-	const rows = useMemo(() => flattenFolders(folders), [folders]);
+	const rows = useMemo(() => visibleFolders(folders, expanded), [folders, expanded]);
 	const parents = useMemo(() => new Map(folders.map((folder) => [folder.id, folder.parentId])), [folders]);
+	useEffect(() => {
+		if (!activeFolder) { revealed.current = null; return; }
+		if (revealed.current === activeFolder || !parents.has(activeFolder)) return;
+		revealed.current = activeFolder;
+		const ancestors: string[] = [];
+		for (let current = parents.get(activeFolder); current && !ancestors.includes(current); current = parents.get(current)) ancestors.push(current);
+		if (ancestors.length) setExpanded((current) => new Set([...current, ...ancestors]));
+	}, [activeFolder, parents]);
+	const dragExpandId = rows.find((folder) => folder.id === dropKey && folder.hasChildren && !expanded.has(folder.id))?.id;
+	useEffect(() => {
+		if (!dragExpandId) return;
+		const timer = window.setTimeout(() => setExpanded((current) => new Set([...current, dragExpandId])), DRAG_EXPAND_MS);
+		return () => window.clearTimeout(timer);
+	}, [dragExpandId]);
 	// True when `folderId` is one of `ancestorIds` or sits somewhere beneath one of them.
 	const isInside = useCallback((folderId: string, ancestorIds: Set<string>) => {
 		for (let current: string | null | undefined = folderId, steps = 0; current && steps < 1000; current = parents.get(current), steps += 1) {
@@ -179,9 +221,16 @@ export function DriveNav({ onNavigate }: { onNavigate?: () => void }) {
 								{rows.length === 0 && <li className="px-4 py-1.5 text-xs text-neutral-500">{t("drive.noFolders")}</li>}
 								{rows.map((folder) => (
 									<li key={folder.id}>
-										<Link href={`/drive?folder=${encodeURIComponent(folder.id)}`} onClick={onNavigate} {...dropProps(folder.id, { kind: "folder", id: folder.id })} aria-current={activeFolder === folder.id ? "page" : undefined} style={{ paddingLeft: 16 + folder.depth * 14 }} className={clsx("flex h-8 items-center gap-2 rounded-full pr-3 text-sm", dropKey === folder.id ? dropHighlight : activeFolder === folder.id ? "bg-blue-100 font-semibold text-blue-900 dark:text-on-fill" : "text-neutral-700 hover:bg-neutral-200/60")}>
-											<Folder size={14} className="shrink-0 text-amber-500" /><span className="truncate">{folder.name}</span>
-										</Link>
+										<div {...dropProps(folder.id, { kind: "folder", id: folder.id })} style={{ paddingLeft: 4 + folder.depth * 14 }} className={clsx("flex h-8 items-center rounded-full text-sm", dropKey === folder.id ? dropHighlight : activeFolder === folder.id ? "bg-blue-100 font-semibold text-blue-900 dark:text-on-fill" : "text-neutral-700 hover:bg-neutral-200/60")}>
+											{folder.hasChildren ? (
+												<button type="button" onClick={() => toggleFolder(folder.id)} aria-expanded={expanded.has(folder.id)} aria-label={`${t("drive.foldersToggle")}: ${folder.name}`} className="flex h-8 w-6 shrink-0 items-center justify-center rounded-full text-neutral-500 hover:text-neutral-800">
+													<ChevronRight size={14} className={clsx("transition-transform", expanded.has(folder.id) && "rotate-90")} />
+												</button>
+											) : <span className="w-6 shrink-0" />}
+											<Link href={`/drive?folder=${encodeURIComponent(folder.id)}`} onClick={onNavigate} aria-current={activeFolder === folder.id ? "page" : undefined} title={folder.name} className="flex h-8 min-w-0 flex-1 items-center gap-2 pr-3">
+												<Folder size={14} className="shrink-0 text-amber-500" /><span className="truncate">{folder.name}</span>
+											</Link>
+										</div>
 									</li>
 								))}
 							</ul>
